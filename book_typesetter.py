@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
 """
-Book Typesetter v2.0
+Book Typesetter v3.0 — Hybrid (Pandoc + python-docx)
 Skill von M PIETROWSKI
 
-Konvertiert Markdown-Kapitel in eine professionelle, KDP-konforme DOCX-Datei.
-Universelles Tool fuer jedes Buchprojekt.
-
-Features:
-- Korrekte Titelei (Schmutztitel, Haupttitel, Impressum, Widmung, IHV)
-- Kapitelspezifische Kopfzeilen und Seitenzahlen
-- keepNext/widowControl (keine verwaisten Ueberschriften oder Hurenkinder)
-- Blocksatz, korrekte Absatzeinzuege, KDP-Masse
-- Literaturverzeichnisse mit haengendem Einzug
-- Fussnoten als hochgestellte Nummern mit Anmerkungsblock
-
-Nutzung:
-    python book_typesetter.py --input-dir ./kapitel --output ./Buch.docx --config book.json
+Schritt 1: Pandoc konvertiert Markdown → DOCX mit ECHTEN Word-Fussnoten
+Schritt 2: python-docx formatiert: Titelei, Sections, Kopfzeilen, Nummerierung, KDP
 
 Abhaengigkeiten:
     pip install python-docx
+    pandoc (muss im PATH sein oder via --pandoc angegeben werden)
 
 Lizenz: MIT
 """
@@ -28,6 +18,8 @@ import re
 import sys
 import json
 import argparse
+import subprocess
+import tempfile
 from docx import Document
 from docx.shared import Pt, Cm, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_BREAK
@@ -56,33 +48,103 @@ DEFAULT_CONFIG = {
     "margin_bottom_cm": 2.0,
     "font": "Georgia",
     "body_size_pt": 11,
-    "h1_size_pt": 20,
-    "h2_size_pt": 14,
-    "h3_size_pt": 12,
-    "footnote_size_pt": 8,
-    "header_size_pt": 8,
-    "lit_size_pt": 10,
-    "impressum_size_pt": 9,
+    "h1_size_pt": 18,
+    "h2_size_pt": 13,
+    "h3_size_pt": 11.5,
+    "footnote_size_pt": 9,
+    "header_size_pt": 7.5,
+    "footer_size_pt": 8,
+    "lit_size_pt": 9,
+    "impressum_size_pt": 8.5,
+    "toc_size_pt": 9,
     "line_indent_cm": 0.75
 }
 
 
-def load_config(config_path=None):
-    """Laedt Konfiguration aus JSON oder nutzt Defaults."""
+def load_config(path=None):
     cfg = DEFAULT_CONFIG.copy()
-    if config_path and os.path.exists(config_path):
-        with open(config_path, 'r', encoding='utf-8') as f:
-            user_cfg = json.load(f)
-        cfg.update(user_cfg)
+    if path and os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            cfg.update(json.load(f))
     return cfg
 
 
 # ============================================================
-# HILFSFUNKTIONEN
+# SCHRITT 1: PANDOC — Markdown → DOCX mit echten Fussnoten
+# ============================================================
+
+def prepare_markdown(input_dir):
+    """Kombiniert alle Kapitel-MDs mit global eindeutigen Fussnoten-IDs."""
+    files = sorted([
+        f for f in os.listdir(input_dir)
+        if f.endswith('.md') and not f.startswith('GESAMT')
+           and not f.startswith('ref') and not f.startswith('00_')
+    ])
+
+    combined = []
+    global_fn = 0
+
+    for f in files:
+        path = os.path.join(input_dir, f)
+        with open(path, 'r', encoding='utf-8') as fh:
+            content = fh.read()
+
+        # Fussnoten global durchnummerieren
+        fn_refs = set(re.findall(r'\[\^(\d+)\]', content))
+        if fn_refs:
+            fn_map = {}
+            for old in sorted(fn_refs, key=lambda x: int(x)):
+                global_fn += 1
+                fn_map[old] = str(global_fn)
+            for old in sorted(fn_map.keys(), key=lambda x: int(x), reverse=True):
+                new = fn_map[old]
+                content = content.replace(f'[^{old}]:', f'[^{new}]:')
+                content = re.sub(rf'\[\^{old}\](?!:)', f'[^{new}]', content)
+
+        combined.append(content)
+
+    print(f"  {len(files)} Kapitel, {global_fn} Fussnoten global nummeriert")
+    return '\n\n'.join(combined)
+
+
+def run_pandoc(markdown_text, output_docx, pandoc_path='pandoc'):
+    """Pandoc: Markdown → DOCX mit echten Fussnoten."""
+    # Markdown in Temp-Datei schreiben
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False, encoding='utf-8') as tmp:
+        tmp.write(markdown_text)
+        tmp_path = tmp.name
+
+    try:
+        cmd = [
+            pandoc_path,
+            tmp_path,
+            '-o', output_docx,
+            '-f', 'markdown+footnotes',
+            '-t', 'docx',
+            '--toc',
+            '--toc-depth=2',
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+
+        warnings = [l for l in result.stderr.split('\n') if 'WARNING' in l]
+        if warnings:
+            print(f"  Pandoc Warnings: {len(warnings)}")
+        else:
+            print(f"  Pandoc: 0 Warnings — alle Fussnoten korrekt")
+
+        if result.returncode != 0:
+            print(f"  PANDOC FEHLER: {result.stderr[:500]}")
+            return False
+        return True
+    finally:
+        os.unlink(tmp_path)
+
+
+# ============================================================
+# SCHRITT 2: PYTHON-DOCX — Formatierung + Titelei + Sections
 # ============================================================
 
 def set_keepnext(para):
-    """Verhindert verwaiste Ueberschriften am Seitenende."""
     pPr = para._element.get_or_add_pPr()
     for tag in ['w:keepNext', 'w:keepLines']:
         if pPr.find(qn(tag)) is None:
@@ -90,14 +152,12 @@ def set_keepnext(para):
 
 
 def set_widow_control(para):
-    """Verhindert Hurenkinder/Schusterjungen."""
     pPr = para._element.get_or_add_pPr()
     if pPr.find(qn('w:widowControl')) is None:
         pPr.append(OxmlElement('w:widowControl'))
 
 
 def add_page_number(paragraph, font_name, font_size):
-    """Fuegt ein Seitenzahl-Feld ein."""
     run = paragraph.add_run()
     run.font.name = font_name
     run.font.size = font_size
@@ -110,7 +170,6 @@ def add_page_number(paragraph, font_name, font_size):
 
 
 def setup_section(section, cfg, header_text=None, page_numbers=True):
-    """Konfiguriert eine Word-Section."""
     section.page_width = Inches(cfg['page_width_inches'])
     section.page_height = Inches(cfg['page_height_inches'])
     section.top_margin = Cm(cfg['margin_top_cm'])
@@ -118,7 +177,6 @@ def setup_section(section, cfg, header_text=None, page_numbers=True):
     section.left_margin = Cm(cfg['margin_inner_cm'])
     section.right_margin = Cm(cfg['margin_outer_cm'])
 
-    # Kopfzeile
     header = section.header
     header.is_linked_to_previous = False
     hp = header.paragraphs[0] if header.paragraphs else header.add_paragraph()
@@ -130,7 +188,6 @@ def setup_section(section, cfg, header_text=None, page_numbers=True):
         run.font.size = Pt(cfg['header_size_pt'])
         run.font.italic = True
         run.font.color.rgb = RGBColor(128, 128, 128)
-        # Trennlinie
         pPr = hp._element.get_or_add_pPr()
         pBdr = OxmlElement('w:pBdr')
         bottom = OxmlElement('w:bottom')
@@ -141,116 +198,25 @@ def setup_section(section, cfg, header_text=None, page_numbers=True):
         pBdr.append(bottom)
         pPr.append(pBdr)
 
-    # Fusszeile
     footer = section.footer
     footer.is_linked_to_previous = False
     fp = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
     fp.clear()
     if page_numbers:
         fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        add_page_number(fp, cfg['font'], Pt(cfg.get('footer_size_pt', 9)))
+        add_page_number(fp, cfg['font'], Pt(cfg.get('footer_size_pt', 8)))
 
 
 def shorten_title(title, max_len=40):
-    """Kuerzt Titel fuer Kopfzeilen."""
     for sep in ['\u2014', ' — ', ' – ', ' - ']:
         if sep in title and len(title) > max_len:
             title = title.split(sep)[0].strip()
     return title[:max_len-3] + '...' if len(title) > max_len else title
 
 
-def parse_markdown(filepath):
-    """Parst Markdown zu (elements, footnotes)."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
-
-    elements = []
-    footnotes = {}
-
-    for line in lines:
-        s = line.strip()
-        if not s or s == '---':
-            continue
-        fn_m = re.match(r'^\[\^(\d+)\]:\s*(.*)', s)
-        if fn_m:
-            footnotes[fn_m.group(1)] = fn_m.group(2)
-            continue
-        if s.startswith('### '):
-            elements.append(('h3', s[4:]))
-        elif s.startswith('## '):
-            elements.append(('h2', s[3:]))
-        elif s.startswith('# '):
-            elements.append(('h1', s[2:]))
-        elif s.startswith('> '):
-            elements.append(('quote', s[2:]))
-        elif s.startswith('- '):
-            elements.append(('bullet', s[2:]))
-        elif re.match(r'^\d+\.\s', s):
-            elements.append(('number', re.sub(r'^\d+\.\s', '', s)))
-        else:
-            elements.append(('para', s))
-
-    return elements, footnotes
-
-
-def add_formatted_para(doc, text, cfg, first_after_heading=False, is_lit=False):
-    """Absatz mit Inline-Markdown, Blocksatz, Fussnoten-Referenzen."""
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-    set_widow_control(p)
-
-    if first_after_heading:
-        p.paragraph_format.first_line_indent = Cm(0)
-
-    if is_lit:
-        p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-        p.paragraph_format.space_after = Pt(3)
-        p.paragraph_format.first_line_indent = Cm(0)
-        p.paragraph_format.left_indent = Cm(1.0)
-        pPr = p._element.get_or_add_pPr()
-        ind = pPr.find(qn('w:ind'))
-        if ind is None:
-            ind = OxmlElement('w:ind')
-            pPr.append(ind)
-        ind.set(qn('w:hanging'), '567')
-
-    fn_refs = re.findall(r'\[\^(\d+)\]', text)
-    clean = re.sub(r'\[\^\d+\]', '', text).strip()
-
-    # Inline bold/italic
-    parts = re.split(r'(\*\*.*?\*\*|\*.*?\*)', clean)
-    for part in parts:
-        if part.startswith('**') and part.endswith('**'):
-            r = p.add_run(part[2:-2])
-            r.bold = True
-        elif part.startswith('*') and part.endswith('*') and not part.startswith('**'):
-            r = p.add_run(part[1:-1])
-            r.italic = True
-        else:
-            r = p.add_run(part)
-        r.font.name = cfg['font']
-        r.font.size = Pt(cfg['lit_size_pt'] if is_lit else cfg['body_size_pt'])
-
-    # Hochgestellte Fussnoten-Nummern
-    for fn_id in fn_refs:
-        r = p.add_run(fn_id)
-        r.font.size = Pt(cfg['footnote_size_pt'])
-        r.font.name = cfg['font']
-        rPr = r._element.get_or_add_rPr()
-        va = OxmlElement('w:vertAlign')
-        va.set(qn('w:val'), 'superscript')
-        rPr.append(va)
-
-    return p
-
-
-# ============================================================
-# BUCHBAU
-# ============================================================
-
-def build_book(input_dir, output_path, cfg):
-    """Baut das komplette Buch."""
-    doc = Document()
+def format_pandoc_output(docx_path, cfg):
+    """Formatiert die Pandoc-DOCX: Titelei, Sections, Kopfzeilen, Nummerierung."""
+    doc = Document(docx_path)
     font = cfg['font']
 
     # === STYLES ===
@@ -274,67 +240,471 @@ def build_book(input_dir, output_path, cfg):
         h.paragraph_format.space_after = Pt(aft)
         h.paragraph_format.first_line_indent = Cm(0)
 
+    # Footnote Text Style
+    for style_name in ['Footnote Text', 'footnote text']:
+        try:
+            fn_s = doc.styles[style_name]
+            fn_s.font.name = font
+            fn_s.font.size = Pt(cfg['footnote_size_pt'])
+            fn_s.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+            fn_s.paragraph_format.space_after = Pt(2)
+            print(f"  Footnote Style '{style_name}' auf {cfg['footnote_size_pt']}pt gesetzt")
+            break
+        except:
+            continue
+
+    # === PAGE SETUP auf allen existierenden Sections ===
+    for section in doc.sections:
+        section.page_width = Inches(cfg['page_width_inches'])
+        section.page_height = Inches(cfg['page_height_inches'])
+        section.top_margin = Cm(cfg['margin_top_cm'])
+        section.bottom_margin = Cm(cfg['margin_bottom_cm'])
+        section.left_margin = Cm(cfg['margin_inner_cm'])
+        section.right_margin = Cm(cfg['margin_outer_cm'])
+
+    # === BLOCKSATZ + WIDOW/ORPHAN + EINZUEGE ===
+    prev_was_heading = False
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+        set_widow_control(para)
+
+        if 'Heading' in sn:
+            set_keepnext(para)
+            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+            para.paragraph_format.first_line_indent = Cm(0)
+            para.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            prev_was_heading = True
+        elif 'TOC' in sn:
+            prev_was_heading = False
+        else:
+            # Blocksatz fuer alles ausser zentrierte Titelei
+            if para.alignment != WD_ALIGN_PARAGRAPH.CENTER:
+                para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+            # Erster Absatz nach Heading: kein Einzug
+            if prev_was_heading and para.text.strip():
+                para.paragraph_format.first_line_indent = Cm(0)
+                prev_was_heading = False
+
+    # === LEERE ABSAETZE ENTFERNEN (Pandoc-Trenner) ===
+    body = doc.element.body
+    removed = 0
+    prev_empty = False
+    for para in list(doc.paragraphs):
+        if not para.text.strip() and 'Normal' in (para.style.name or ''):
+            has_fields = any(r._element.findall(f'.//{qn("w:fldChar")}') for r in para.runs)
+            if not has_fields:
+                if prev_empty:
+                    body.remove(para._element)
+                    removed += 1
+                prev_empty = True
+            else:
+                prev_empty = False
+        else:
+            prev_empty = False
+    print(f"  {removed} doppelte Leerzeilen entfernt")
+
+    # === KAPITELNUMMERIERUNG ===
+    no_number = ['Vorwort', 'Glossar', 'Über den Autor', 'Ueber den Autor', 'Inhalt']
+    chapter_num = 0
+    h2_counter = 0
+    h3_counter = 0
+    needs_number = False
+
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+
+        if 'Heading 1' in sn:
+            title = para.text.strip()
+            needs_number = not any(kw in title for kw in no_number)
+            if needs_number:
+                chapter_num += 1
+                # "Kapitel X" als Prefix einfuegen
+                para.clear()
+                r = para.add_run(f'Kapitel {chapter_num}\n')
+                r.font.name = font
+                r.font.size = Pt(12)
+                r.bold = False
+                r.font.color.rgb = RGBColor(128, 128, 128)
+                r = para.add_run(title)
+                r.font.name = font
+                r.font.size = Pt(cfg['h1_size_pt'])
+                r.bold = True
+            h2_counter = 0
+            h3_counter = 0
+
+            # pageBreakBefore ENTFERNEN — Section-Breaks uebernehmen den Seitenumbruch
+            pPr = para._element.get_or_add_pPr()
+            existing_pb = pPr.find(qn('w:pageBreakBefore'))
+            if existing_pb is not None:
+                pPr.remove(existing_pb)
+
+        elif 'Heading 2' in sn:
+            title = para.text.strip()
+            if needs_number and 'Literatur' not in title and 'Quellenverzeichnis' not in title:
+                h2_counter += 1
+                h3_counter = 0
+                para.clear()
+                r = para.add_run(f'{chapter_num}.{h2_counter}  {title}')
+                r.font.name = font
+                r.font.size = Pt(cfg['h2_size_pt'])
+                r.bold = True
+
+        elif 'Heading 3' in sn:
+            title = para.text.strip()
+            if needs_number and 'Literatur' not in title and 'Quellenverzeichnis' not in title and 'Anmerkungen' not in title:
+                h3_counter += 1
+                para.clear()
+                r = para.add_run(f'{chapter_num}.{h2_counter}.{h3_counter}  {title}')
+                r.font.name = font
+                r.font.size = Pt(cfg['h3_size_pt'])
+                r.bold = True
+
+    print(f"  {chapter_num} Kapitel nummeriert")
+
+    # === LITERATURVERZEICHNISSE: Kleinere Schrift, haengender Einzug ===
+    in_lit = False
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+        text = para.text.strip()
+
+        if 'Heading' in sn and ('Literatur' in text or 'Quellenverzeichnis' in text):
+            in_lit = True
+            continue
+        if 'Heading 1' in sn or ('Heading 2' in sn and 'Literatur' not in text and 'Quellen' not in text):
+            in_lit = False
+
+        if in_lit and 'Heading' not in sn and text:
+            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+            para.paragraph_format.space_after = Pt(3)
+            para.paragraph_format.first_line_indent = Cm(0)
+            para.paragraph_format.left_indent = Cm(1.0)
+            pPr = para._element.get_or_add_pPr()
+            ind = pPr.find(qn('w:ind'))
+            if ind is None:
+                ind = OxmlElement('w:ind')
+                pPr.append(ind)
+            ind.set(qn('w:hanging'), '567')
+            for run in para.runs:
+                run.font.size = Pt(cfg['lit_size_pt'])
+                run.font.name = font
+
+    # === SECTION-BREAKS VOR JEDEM H1 + KAPITELSPEZIFISCHE KOPFZEILEN ===
+    # Sammle alle H1-Positionen und ihre Titel
+    h1_paragraphs = []
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+        if 'Heading 1' in sn:
+            # Originaltitel extrahieren (vor der Nummerierung)
+            title = para.text.strip()
+            # "Kapitel X\nTitel" → nur Titel
+            if '\n' in title:
+                title = title.split('\n', 1)[1].strip()
+            h1_paragraphs.append((para, shorten_title(title)))
+
+    # Section-Break VOR jedem H1: Einen leeren Absatz mit sectPr einfuegen
+    # Dieser Absatz wird unsichtbar und erzeugt den Seitenumbruch + neue Section
+    section_count = 0
+    for h1_para, short_title in h1_paragraphs:
+        # Neuen leeren Absatz direkt VOR dem H1 einfuegen
+        break_para = OxmlElement('w:p')
+        break_pPr = OxmlElement('w:pPr')
+
+        # Absatz unsichtbar machen (keine Hoehe)
+        spacing = OxmlElement('w:spacing')
+        spacing.set(qn('w:before'), '0')
+        spacing.set(qn('w:after'), '0')
+        spacing.set(qn('w:line'), '240')
+        spacing.set(qn('w:lineRule'), 'auto')
+        break_pPr.append(spacing)
+
+        # Schriftgroesse minimal
+        rPr_para = OxmlElement('w:rPr')
+        sz = OxmlElement('w:sz')
+        sz.set(qn('w:val'), '2')  # 1pt — praktisch unsichtbar
+        rPr_para.append(sz)
+        break_pPr.append(rPr_para)
+
+        # sectPr = Section-Break
+        sectPr = OxmlElement('w:sectPr')
+        sect_type = OxmlElement('w:type')
+        sect_type.set(qn('w:val'), 'nextPage')
+        sectPr.append(sect_type)
+        pgSz = OxmlElement('w:pgSz')
+        pgSz.set(qn('w:w'), str(int(cfg['page_width_inches'] * 1440)))
+        pgSz.set(qn('w:h'), str(int(cfg['page_height_inches'] * 1440)))
+        sectPr.append(pgSz)
+        pgMar = OxmlElement('w:pgMar')
+        pgMar.set(qn('w:top'), str(int(cfg['margin_top_cm'] * 567)))
+        pgMar.set(qn('w:bottom'), str(int(cfg['margin_bottom_cm'] * 567)))
+        pgMar.set(qn('w:left'), str(int(cfg['margin_inner_cm'] * 567)))
+        pgMar.set(qn('w:right'), str(int(cfg['margin_outer_cm'] * 567)))
+        sectPr.append(pgMar)
+        break_pPr.append(sectPr)
+
+        break_para.append(break_pPr)
+
+        # VOR dem H1 einfuegen
+        h1_para._element.addprevious(break_para)
+        section_count += 1
+
+    # Dokument neu laden damit die Sections erkannt werden
+    doc.save(docx_path)
+    doc = Document(docx_path)
+
+    # Gerade/ungerade Seiten aktivieren (fuer links-/rechtsbuendige Seitenzahlen)
+    settings = doc.settings.element
+    if settings.find(qn('w:evenAndOddHeaders')) is None:
+        settings.append(OxmlElement('w:evenAndOddHeaders'))
+
+    # Jetzt Kopfzeilen pro Section setzen
+    sections = list(doc.sections)
+    print(f"  {len(sections)} Sections nach Section-Breaks")
+
+    # Kapitel-Titel den Sections zuordnen
+    # Section 0 = Titelei/IHV (wird spaeter durch Titelei ueberschrieben)
+    # Section 1+ = Kapitel
+    chapter_titles_for_sections = []
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+        if 'Heading 1' in sn:
+            title = para.text.strip()
+            if '\n' in title:
+                title = title.split('\n', 1)[1].strip()
+            chapter_titles_for_sections.append(shorten_title(title))
+
+    def make_header_para(para, text, cfg, font):
+        """Setzt einen Kopfzeilen-Absatz mit Text und Trennlinie."""
+        para.clear()
+        run = para.add_run(text)
+        run.font.name = font
+        run.font.size = Pt(cfg['header_size_pt'])
+        run.font.italic = True
+        run.font.color.rgb = RGBColor(128, 128, 128)
+        pPr = para._element.get_or_add_pPr()
+        pBdr = OxmlElement('w:pBdr')
+        bottom = OxmlElement('w:bottom')
+        bottom.set(qn('w:val'), 'single')
+        bottom.set(qn('w:sz'), '4')
+        bottom.set(qn('w:space'), '1')
+        bottom.set(qn('w:color'), 'C0C0C0')
+        pBdr.append(bottom)
+        pPr.append(pBdr)
+
+    for i, section in enumerate(sections):
+        # Kapitelname bestimmen
+        if i == 0:
+            header_text = cfg['title']
+        elif i - 1 < len(chapter_titles_for_sections):
+            header_text = chapter_titles_for_sections[i - 1]
+        else:
+            header_text = cfg['title']
+
+        # Ungerade Seiten (rechts) — Kapitelname rechtsbuendig
+        header_odd = section.header
+        header_odd.is_linked_to_previous = False
+        hp_odd = header_odd.paragraphs[0] if header_odd.paragraphs else header_odd.add_paragraph()
+        make_header_para(hp_odd, header_text, cfg, font)
+        hp_odd.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+        # Gerade Seiten (links) — Buchtitel linksbuendig
+        header_even = section.even_page_header
+        header_even.is_linked_to_previous = False
+        hp_even = header_even.paragraphs[0] if header_even.paragraphs else header_even.add_paragraph()
+        make_header_para(hp_even, cfg['title'], cfg, font)
+        hp_even.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+        # Ungerade Fusszeile — rechtsbuendig
+        footer_odd = section.footer
+        footer_odd.is_linked_to_previous = False
+        fp_odd = footer_odd.paragraphs[0] if footer_odd.paragraphs else footer_odd.add_paragraph()
+        fp_odd.clear()
+        fp_odd.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        add_page_number(fp_odd, font, Pt(cfg.get('footer_size_pt', 8)))
+
+        # Gerade Fusszeile — linksbuendig
+        footer_even = section.even_page_footer
+        footer_even.is_linked_to_previous = False
+        fp_even = footer_even.paragraphs[0] if footer_even.paragraphs else footer_even.add_paragraph()
+        fp_even.clear()
+        fp_even.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        add_page_number(fp_even, font, Pt(cfg.get('footer_size_pt', 8)))
+
+    # === pageBreakBefore DEAKTIVIEREN auf H1-Style und allen H1-Absaetzen ===
+    # Explizit val="0" setzen, nicht nur entfernen (Style kann es sonst vererben)
     try:
-        fn_s = doc.styles['Footnote Text']
-        fn_s.font.name = font
-        fn_s.font.size = Pt(cfg['footnote_size_pt'])
-        fn_s.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-    except:
-        pass
+        h1_style = doc.styles['Heading 1']
+        h1_pPr = h1_style.element.get_or_add_pPr()
+        # Vorhandenes entfernen
+        pb = h1_pPr.find(qn('w:pageBreakBefore'))
+        if pb is not None:
+            h1_pPr.remove(pb)
+        # Explizit auf false setzen
+        pb_false = OxmlElement('w:pageBreakBefore')
+        pb_false.set(qn('w:val'), '0')
+        h1_pPr.append(pb_false)
+        print(f"  H1-Style: pageBreakBefore=false gesetzt")
+    except Exception as e:
+        print(f"  H1-Style Warnung: {e}")
 
-    # === TITELEI ===
-    setup_section(doc.sections[0], cfg, header_text=None, page_numbers=False)
+    # Auch auf jedem einzelnen H1-Absatz explizit deaktivieren
+    for para in doc.paragraphs:
+        sn = para.style.name or ''
+        if 'Heading 1' in sn:
+            pPr = para._element.get_or_add_pPr()
+            pb = pPr.find(qn('w:pageBreakBefore'))
+            if pb is not None:
+                pPr.remove(pb)
+            pb_false = OxmlElement('w:pageBreakBefore')
+            pb_false.set(qn('w:val'), '0')
+            pPr.append(pb_false)
 
-    # Schmutztitel
-    p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(200)
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.first_line_indent = Cm(0)
-    r = p.add_run(cfg['title'])
-    r.font.name = font
-    r.font.size = Pt(16)
-    r.italic = True
+    # === TITELEI EINFUEGEN (vor dem bestehenden Inhalt) ===
+    insert_titelei(doc, cfg)
 
-    # Haupttitel
-    p = doc.add_paragraph()
-    p.add_run().add_break(WD_BREAK.PAGE)
+    # === SPEICHERN ===
+    doc.save(docx_path)
 
-    p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(140)
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.first_line_indent = Cm(0)
-    r = p.add_run(cfg['author'].upper())
-    r.font.name = font
-    r.font.size = Pt(12)
+    wc = sum(len(p.text.split()) for p in doc.paragraphs)
+    print(f"  Formatierung abgeschlossen: {wc} Woerter, ~{wc//220} Seiten")
 
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(24)
-    p.paragraph_format.first_line_indent = Cm(0)
-    r = p.add_run(cfg['title'])
-    r.font.name = font
-    r.font.size = Pt(26)
-    r.bold = True
 
+def insert_titelei(doc, cfg):
+    """Fuegt Titelei VOR den bestehenden Inhalt ein."""
+    font = cfg['font']
+    body = doc.element.body
+
+    # Alle neuen Elemente sammeln und dann am Anfang einfuegen
+    # Wir muessen VOR dem ersten existierenden Absatz einfuegen
+    first_element = body[0] if len(body) > 0 else None
+
+    titelei_paragraphs = []
+
+    # --- Schmutztitel ---
+    p = OxmlElement('w:p')
+    pPr = OxmlElement('w:pPr')
+    jc = OxmlElement('w:jc')
+    jc.set(qn('w:val'), 'center')
+    pPr.append(jc)
+    spacing = OxmlElement('w:spacing')
+    spacing.set(qn('w:before'), '4000')  # ~200pt Abstand oben
+    pPr.append(spacing)
+    ind = OxmlElement('w:ind')
+    ind.set(qn('w:firstLine'), '0')
+    pPr.append(ind)
+    p.append(pPr)
+    r = OxmlElement('w:r')
+    rPr = OxmlElement('w:rPr')
+    rFonts = OxmlElement('w:rFonts')
+    rFonts.set(qn('w:ascii'), font)
+    rFonts.set(qn('w:hAnsi'), font)
+    rPr.append(rFonts)
+    sz = OxmlElement('w:sz')
+    sz.set(qn('w:val'), '32')  # 16pt
+    rPr.append(sz)
+    i_el = OxmlElement('w:i')
+    rPr.append(i_el)
+    r.append(rPr)
+    t = OxmlElement('w:t')
+    t.text = cfg['title']
+    r.append(t)
+    p.append(r)
+    titelei_paragraphs.append(p)
+
+    # --- Seitenumbruch zum Haupttitel ---
+    p_break = OxmlElement('w:p')
+    r_break = OxmlElement('w:r')
+    br = OxmlElement('w:br')
+    br.set(qn('w:type'), 'page')
+    r_break.append(br)
+    p_break.append(r_break)
+    titelei_paragraphs.append(p_break)
+
+    # --- Haupttitel: Autor ---
+    for text, size, bold, space_before, is_italic in [
+        (cfg['author'].upper(), '24', False, '2800', False),
+        (cfg['title'], '52', True, '480', False),
+    ]:
+        p = OxmlElement('w:p')
+        pPr = OxmlElement('w:pPr')
+        jc = OxmlElement('w:jc')
+        jc.set(qn('w:val'), 'center')
+        pPr.append(jc)
+        spacing = OxmlElement('w:spacing')
+        spacing.set(qn('w:before'), space_before)
+        pPr.append(spacing)
+        ind = OxmlElement('w:ind')
+        ind.set(qn('w:firstLine'), '0')
+        pPr.append(ind)
+        p.append(pPr)
+        r = OxmlElement('w:r')
+        rPr = OxmlElement('w:rPr')
+        rFonts = OxmlElement('w:rFonts')
+        rFonts.set(qn('w:ascii'), font)
+        rFonts.set(qn('w:hAnsi'), font)
+        rPr.append(rFonts)
+        sz = OxmlElement('w:sz')
+        sz.set(qn('w:val'), size)
+        rPr.append(sz)
+        if bold:
+            b_el = OxmlElement('w:b')
+            rPr.append(b_el)
+        r.append(rPr)
+        t = OxmlElement('w:t')
+        t.text = text
+        r.append(t)
+        p.append(r)
+        titelei_paragraphs.append(p)
+
+    # Untertitel-Zeilen
     if cfg.get('subtitle'):
         for line in cfg['subtitle'].split('\n'):
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_after = Pt(2)
-            p.paragraph_format.first_line_indent = Cm(0)
-            p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-            if line.strip():
-                r = p.add_run(line.strip())
-                r.font.name = font
-                r.font.size = Pt(11)
+            line = line.strip()
+            p = OxmlElement('w:p')
+            pPr = OxmlElement('w:pPr')
+            jc = OxmlElement('w:jc')
+            jc.set(qn('w:val'), 'center')
+            pPr.append(jc)
+            spacing = OxmlElement('w:spacing')
+            spacing.set(qn('w:after'), '40')
+            pPr.append(spacing)
+            lsp = OxmlElement('w:spacing')
+            lsp.set(qn('w:line'), '240')
+            pPr.append(lsp)
+            ind = OxmlElement('w:ind')
+            ind.set(qn('w:firstLine'), '0')
+            pPr.append(ind)
+            p.append(pPr)
+            if line:
+                r = OxmlElement('w:r')
+                rPr = OxmlElement('w:rPr')
+                rFonts = OxmlElement('w:rFonts')
+                rFonts.set(qn('w:ascii'), font)
+                rFonts.set(qn('w:hAnsi'), font)
+                rPr.append(rFonts)
+                sz = OxmlElement('w:sz')
+                sz.set(qn('w:val'), '22')  # 11pt
+                rPr.append(sz)
+                r.append(rPr)
+                t = OxmlElement('w:t')
+                t.text = line
+                t.set(qn('xml:space'), 'preserve')
+                r.append(t)
+                p.append(r)
+            titelei_paragraphs.append(p)
 
-    # Impressum
-    p = doc.add_paragraph()
-    p.add_run().add_break(WD_BREAK.PAGE)
+    # --- Seitenumbruch zum Impressum ---
+    p_break2 = OxmlElement('w:p')
+    r_break2 = OxmlElement('w:r')
+    br2 = OxmlElement('w:br')
+    br2.set(qn('w:type'), 'page')
+    r_break2.append(br2)
+    p_break2.append(r_break2)
+    titelei_paragraphs.append(p_break2)
 
+    # --- Impressum ---
     impressum_lines = [
-        f'{cfg["title"]}',
-        '', cfg['author'], f'1. Auflage, {cfg["year"]}', '',
+        f'{cfg["title"]}', '', cfg['author'], f'1. Auflage, {cfg["year"]}', '',
         f'\u00a9 {cfg["year"]} {cfg["author"]}. Alle Rechte vorbehalten.', '',
         f'ISBN: {cfg["isbn"]}', '',
         f'Druck und Verlag: {cfg["publisher"]}',
@@ -343,174 +713,143 @@ def build_book(input_dir, output_path, cfg):
         impressum_lines.extend(['', cfg['disclaimer']])
 
     for line in impressum_lines:
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        p.paragraph_format.first_line_indent = Cm(0)
-        p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-        p.paragraph_format.space_after = Pt(3)
+        p = OxmlElement('w:p')
+        pPr = OxmlElement('w:pPr')
+        spacing = OxmlElement('w:spacing')
+        spacing.set(qn('w:after'), '60')
+        pPr.append(spacing)
+        lsp = OxmlElement('w:spacing')
+        lsp.set(qn('w:line'), '240')
+        pPr.append(lsp)
+        ind = OxmlElement('w:ind')
+        ind.set(qn('w:firstLine'), '0')
+        pPr.append(ind)
+        p.append(pPr)
         if line.strip():
-            r = p.add_run(line)
-            r.font.name = font
-            r.font.size = Pt(cfg['impressum_size_pt'])
+            r = OxmlElement('w:r')
+            rPr = OxmlElement('w:rPr')
+            rFonts = OxmlElement('w:rFonts')
+            rFonts.set(qn('w:ascii'), font)
+            rFonts.set(qn('w:hAnsi'), font)
+            rPr.append(rFonts)
+            sz = OxmlElement('w:sz')
+            sz.set(qn('w:val'), '17')  # 8.5pt
+            rPr.append(sz)
+            r.append(rPr)
+            t = OxmlElement('w:t')
+            t.text = line
+            t.set(qn('xml:space'), 'preserve')
+            r.append(t)
+            p.append(r)
+        titelei_paragraphs.append(p)
 
-    # Widmung
+    # --- Seitenumbruch zur Widmung ---
+    p_break3 = OxmlElement('w:p')
+    r_break3 = OxmlElement('w:r')
+    br3 = OxmlElement('w:br')
+    br3.set(qn('w:type'), 'page')
+    r_break3.append(br3)
+    p_break3.append(r_break3)
+    titelei_paragraphs.append(p_break3)
+
+    # --- Widmung ---
     if cfg.get('widmung'):
-        p = doc.add_paragraph()
-        p.add_run().add_break(WD_BREAK.PAGE)
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(200)
+        # Leerraum oben
+        p_space = OxmlElement('w:p')
+        pPr = OxmlElement('w:pPr')
+        spacing = OxmlElement('w:spacing')
+        spacing.set(qn('w:before'), '4000')
+        pPr.append(spacing)
+        p_space.append(pPr)
+        titelei_paragraphs.append(p_space)
+
         for wl in cfg['widmung']:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.first_line_indent = Cm(0)
-            p.paragraph_format.space_after = Pt(3)
-            p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+            p = OxmlElement('w:p')
+            pPr = OxmlElement('w:pPr')
+            jc = OxmlElement('w:jc')
+            jc.set(qn('w:val'), 'center')
+            pPr.append(jc)
+            spacing = OxmlElement('w:spacing')
+            spacing.set(qn('w:after'), '60')
+            pPr.append(spacing)
+            lsp = OxmlElement('w:spacing')
+            lsp.set(qn('w:line'), '240')
+            pPr.append(lsp)
+            ind = OxmlElement('w:ind')
+            ind.set(qn('w:firstLine'), '0')
+            pPr.append(ind)
+            p.append(pPr)
             if wl.strip():
-                r = p.add_run(wl.strip())
-                r.font.name = font
-                r.font.size = Pt(11)
-                r.italic = True
+                r = OxmlElement('w:r')
+                rPr = OxmlElement('w:rPr')
+                rFonts = OxmlElement('w:rFonts')
+                rFonts.set(qn('w:ascii'), font)
+                rFonts.set(qn('w:hAnsi'), font)
+                rPr.append(rFonts)
+                sz = OxmlElement('w:sz')
+                sz.set(qn('w:val'), '22')  # 11pt
+                rPr.append(sz)
+                i_el = OxmlElement('w:i')
+                rPr.append(i_el)
+                r.append(rPr)
+                t = OxmlElement('w:t')
+                t.text = wl.strip()
+                t.set(qn('xml:space'), 'preserve')
+                r.append(t)
+                p.append(r)
+            titelei_paragraphs.append(p)
 
-    # Inhaltsverzeichnis
-    p = doc.add_paragraph()
-    p.add_run().add_break(WD_BREAK.PAGE)
+    # --- Seitenumbruch vor dem IHV (das Pandoc schon erzeugt hat) ---
+    p_break4 = OxmlElement('w:p')
+    r_break4 = OxmlElement('w:r')
+    br4 = OxmlElement('w:br')
+    br4.set(qn('w:type'), 'page')
+    r_break4.append(br4)
+    p_break4.append(r_break4)
+    titelei_paragraphs.append(p_break4)
 
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.first_line_indent = Cm(0)
-    p.paragraph_format.space_after = Pt(24)
-    r = p.add_run('Inhalt')
-    r.font.name = font
-    r.font.size = Pt(16)
-    r.bold = True
+    # Alle Titelei-Elemente VOR dem ersten bestehenden Element einfuegen
+    for i, elem in enumerate(titelei_paragraphs):
+        body.insert(i, elem)
 
-    p = doc.add_paragraph()
-    p.paragraph_format.first_line_indent = Cm(0)
-    run = p.add_run()
-    for ftype, val in [('begin', None), (None, ' TOC \\o "1-2" \\h \\z \\u '), ('separate', None)]:
-        if ftype:
-            el = parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="{ftype}"/>')
-        else:
-            el = parse_xml(f'<w:instrText {nsdecls("w")} xml:space="preserve">{val}</w:instrText>')
-        run._element.append(el)
-    r2 = p.add_run('[Rechtsklick \u2192 Felder aktualisieren]')
-    r2.font.name = font
-    r2.font.size = Pt(cfg.get('toc_size_pt', 10))
-    r2.font.color.rgb = RGBColor(128, 128, 128)
-    run._element.append(parse_xml(f'<w:fldChar {nsdecls("w")} w:fldCharType="end"/>'))
-
-    # === KAPITEL ===
-    chapter_files = sorted([
-        f for f in os.listdir(input_dir)
-        if f.endswith('.md') and not f.startswith('GESAMT') and not f.startswith('ref')
-           and not f.startswith('00_')
-    ])
-
-    print(f"Verarbeite {len(chapter_files)} Kapitel...")
-
-    for ci, cf in enumerate(chapter_files):
-        fpath = os.path.join(input_dir, cf)
-        elements, fn_defs = parse_markdown(fpath)
-        if not elements:
-            continue
-
-        ch_title = next((t for tp, t in elements if tp == 'h1'), cf)
-        short = shorten_title(ch_title)
-
-        new_sec = doc.add_section()
-        setup_section(new_sec, cfg, header_text=short, page_numbers=True)
-
-        prev_type = None
-        in_lit = False
-
-        for etype, etext in elements:
-            if etype in ('h2', 'h3') and ('Literatur' in etext or 'Quellenverzeichnis' in etext):
-                in_lit = True
-            elif etype == 'h1':
-                in_lit = False
-
-            is_first = prev_type in ('h1', 'h2', 'h3')
-
-            if etype == 'h1':
-                h = doc.add_heading(etext, level=1)
-                set_keepnext(h)
-                h._element.get_or_add_pPr().append(OxmlElement('w:pageBreakBefore'))
-            elif etype == 'h2':
-                h = doc.add_heading(etext, level=2)
-                set_keepnext(h)
-            elif etype == 'h3':
-                h = doc.add_heading(etext, level=3)
-                set_keepnext(h)
-            elif etype == 'quote':
-                p = add_formatted_para(doc, etext, cfg, first_after_heading=is_first)
-                p.paragraph_format.left_indent = Cm(1.0)
-                p.paragraph_format.right_indent = Cm(0.5)
-                for r in p.runs:
-                    r.italic = True
-            elif etype == 'bullet':
-                p = add_formatted_para(doc, etext, cfg, first_after_heading=True)
-                p.paragraph_format.first_line_indent = Cm(0)
-                p.paragraph_format.left_indent = Cm(1.0)
-            elif etype == 'number':
-                p = add_formatted_para(doc, etext, cfg, first_after_heading=True)
-                p.paragraph_format.first_line_indent = Cm(0)
-                p.paragraph_format.left_indent = Cm(1.0)
-            elif etype == 'para':
-                add_formatted_para(doc, etext, cfg, first_after_heading=is_first, is_lit=in_lit)
-
-            prev_type = etype
-
-        # Anmerkungen
-        if fn_defs:
-            h = doc.add_heading('Anmerkungen', level=3)
-            set_keepnext(h)
-            for fn_id in sorted(fn_defs.keys(), key=lambda x: int(x)):
-                p = doc.add_paragraph()
-                p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
-                p.paragraph_format.space_after = Pt(2)
-                p.paragraph_format.first_line_indent = Cm(0)
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                set_widow_control(p)
-                r = p.add_run(f'{fn_id}  ')
-                r.font.name = font
-                r.font.size = Pt(cfg['footnote_size_pt'])
-                r.bold = True
-                parts = re.split(r'(\*\*.*?\*\*|\*.*?\*)', fn_defs[fn_id])
-                for part in parts:
-                    if part.startswith('**') and part.endswith('**'):
-                        r = p.add_run(part[2:-2])
-                        r.bold = True
-                    elif part.startswith('*') and part.endswith('*'):
-                        r = p.add_run(part[1:-1])
-                        r.italic = True
-                    else:
-                        r = p.add_run(part)
-                    r.font.name = font
-                    r.font.size = Pt(cfg['footnote_size_pt'])
-
-        print(f"  [{ci+1}/{len(chapter_files)}] {short}")
-
-    # === SPEICHERN ===
-    doc.save(output_path)
-    wc = sum(len(p.text.split()) for p in doc.paragraphs)
-    print(f"\nGespeichert: {output_path}")
-    print(f"Woerter: {wc} | Seiten: ~{wc//220} | Sections: {len(doc.sections)}")
+    print(f"  Titelei eingefuegt: Schmutztitel, Haupttitel, Impressum, Widmung")
 
 
 # ============================================================
 # MAIN
 # ============================================================
 
+def build_book(input_dir, output_path, cfg, pandoc_path='pandoc'):
+    print("=== Book Typesetter v3.0 (Hybrid: Pandoc + python-docx) ===\n")
+
+    # Schritt 1: Markdown vorbereiten
+    print("Schritt 1: Markdown vorbereiten...")
+    md_text = prepare_markdown(input_dir)
+
+    # Schritt 2: Pandoc → DOCX mit echten Fussnoten
+    print("Schritt 2: Pandoc konvertiert (echte Fussnoten)...")
+    success = run_pandoc(md_text, output_path, pandoc_path)
+    if not success:
+        print("ABBRUCH: Pandoc-Konvertierung fehlgeschlagen")
+        return
+
+    # Schritt 3: Formatierung
+    print("Schritt 3: Formatierung (Titelei, Nummerierung, KDP)...")
+    format_pandoc_output(output_path, cfg)
+
+    print(f"\nFERTIG: {output_path}")
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
-        description='Book Typesetter v2.0 — Skill von M PIETROWSKI\n'
-                    'Konvertiert Markdown-Kapitel in professionelle KDP-konforme DOCX.',
+        description='Book Typesetter v3.0 — Skill von M PIETROWSKI',
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument('--input-dir', required=True, help='Verzeichnis mit Markdown-Kapiteln')
-    parser.add_argument('--output', required=True, help='Ausgabe-DOCX-Datei')
-    parser.add_argument('--config', help='Optionale JSON-Konfigurationsdatei mit Buch-Metadaten')
+    parser.add_argument('--input-dir', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--config', help='JSON-Konfigurationsdatei')
+    parser.add_argument('--pandoc', default='pandoc', help='Pfad zu pandoc')
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    build_book(args.input_dir, args.output, cfg)
+    build_book(args.input_dir, args.output, cfg, args.pandoc)
