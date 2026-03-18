@@ -305,7 +305,7 @@ def format_pandoc_output(docx_path, cfg):
     print(f"  {removed} doppelte Leerzeilen entfernt")
 
     # === KAPITELNUMMERIERUNG ===
-    no_number = ['Vorwort', 'Glossar', 'Über den Autor', 'Ueber den Autor', 'Inhalt']
+    no_number = ['Vorwort', 'Glossar', 'Über den Autor', 'Ueber den Autor', 'Inhalt', 'Zur Methode']
     chapter_num = 0
     h2_counter = 0
     h3_counter = 0
@@ -816,6 +816,116 @@ def insert_titelei(doc, cfg):
 
 
 # ============================================================
+# POLISH — Nachbearbeitung einer fertigen KDP-DOCX
+# ============================================================
+
+def polish_kdp(docx_path):
+    """
+    Oeffnet eine fertige DOCX und optimiert Raender, Styles und
+    entfernt nicht-druckbare Kommentar-Markierungen fuer den Druck.
+    Font (Georgia 11pt) und Heading-Fontgroessen bleiben unveraendert.
+    """
+    from docx.shared import Mm
+    from lxml import etree
+
+    print(f"=== KDP Polish: {docx_path} ===\n")
+    doc = Document(docx_path)
+
+    # --- 1. Seitenraender (alle Sections) ---
+    for section in doc.sections:
+        section.left_margin = Mm(22)
+        section.right_margin = Mm(15)
+        section.top_margin = Mm(18)
+        section.bottom_margin = Mm(18)
+        # Seitenformat bleibt 152.4 x 228.6 mm
+        section.page_width = Mm(152.4)
+        section.page_height = Mm(228.6)
+    print(f"  {len(doc.sections)} Sections: Raender 22/15/18/18 mm gesetzt")
+
+    # --- 2. Style "Normal" ---
+    ns = doc.styles['Normal']
+    ns.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+    ns.paragraph_format.line_spacing = 1.2
+    ns.paragraph_format.space_after = Pt(4)
+    ns.paragraph_format.space_before = Pt(0)
+    ns.paragraph_format.first_line_indent = Pt(15)
+    print("  Style Normal: 1.2x, 0/4pt, indent 15pt")
+
+    # --- 3. Style "Body Text" ---
+    try:
+        bt = doc.styles['Body Text']
+        bt.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+        bt.paragraph_format.line_spacing = 1.2
+        bt.paragraph_format.space_before = Pt(6)
+        bt.paragraph_format.space_after = Pt(6)
+        print("  Style Body Text: 1.2x, 6/6pt")
+    except KeyError:
+        print("  Style Body Text: nicht vorhanden, uebersprungen")
+
+    # --- 4. Style "First Paragraph" ---
+    try:
+        fp = doc.styles['First Paragraph']
+        fp.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+        fp.paragraph_format.line_spacing = 1.2
+        print("  Style First Paragraph: 1.2x")
+    except KeyError:
+        print("  Style First Paragraph: nicht vorhanden, uebersprungen")
+
+    # --- 5. Style "Compact" ---
+    try:
+        cp = doc.styles['Compact']
+        cp.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+        cp.paragraph_format.line_spacing = 1.15
+        print("  Style Compact: 1.15x")
+    except KeyError:
+        print("  Style Compact: nicht vorhanden, uebersprungen")
+
+    # --- 6. Style "Heading 1" ---
+    try:
+        h1 = doc.styles['Heading 1']
+        h1.paragraph_format.space_before = Pt(36)
+        h1.paragraph_format.space_after = Pt(18)
+        print("  Style Heading 1: 36/18pt")
+    except KeyError:
+        print("  Style Heading 1: nicht vorhanden, uebersprungen")
+
+    # --- 7. Style "Heading 2" ---
+    try:
+        h2 = doc.styles['Heading 2']
+        h2.paragraph_format.space_before = Pt(18)
+        h2.paragraph_format.space_after = Pt(9)
+        print("  Style Heading 2: 18/9pt")
+    except KeyError:
+        print("  Style Heading 2: nicht vorhanden, uebersprungen")
+
+    # --- 8. Nicht-druckbare Kommentar-Markierungen entfernen ---
+    body_xml = doc.element.body
+    comment_tags = [
+        qn('w:commentRangeStart'),
+        qn('w:commentRangeEnd'),
+        qn('w:commentReference'),
+    ]
+    removed_count = 0
+    for tag in comment_tags:
+        for elem in body_xml.findall('.//' + tag):
+            elem.getparent().remove(elem)
+            removed_count += 1
+
+    # Comments-Relationship aus doc.part.rels entfernen
+    rels_to_remove = []
+    for rel_id, rel in doc.part.rels.items():
+        if 'comments' in rel.reltype.lower():
+            rels_to_remove.append(rel_id)
+    for rel_id in rels_to_remove:
+        del doc.part.rels[rel_id]
+    print(f"  {removed_count} Kommentar-Elemente + {len(rels_to_remove)} Relationships entfernt")
+
+    # --- 9. Speichern ---
+    doc.save(docx_path)
+    print(f"\nFERTIG: {docx_path} (ueberschrieben)")
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -845,11 +955,18 @@ if __name__ == '__main__':
         description='Book Typesetter v3.0 — Skill von M PIETROWSKI',
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument('--input-dir', required=True)
-    parser.add_argument('--output', required=True)
+    parser.add_argument('--polish', metavar='DOCX',
+                        help='Nachbearbeitung: Raender, Styles, Kommentare entfernen')
+    parser.add_argument('--input-dir')
+    parser.add_argument('--output')
     parser.add_argument('--config', help='JSON-Konfigurationsdatei')
     parser.add_argument('--pandoc', default='pandoc', help='Pfad zu pandoc')
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
-    build_book(args.input_dir, args.output, cfg, args.pandoc)
+    if args.polish:
+        polish_kdp(args.polish)
+    elif args.input_dir and args.output:
+        cfg = load_config(args.config)
+        build_book(args.input_dir, args.output, cfg, args.pandoc)
+    else:
+        parser.error('Entweder --polish DOCX oder --input-dir + --output angeben')
